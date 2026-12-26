@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+#
+# Find .dv files, convert them to .mp4, and sort them into YYYY-MM-DD folders
+# by recording date. Originals are only read.
+#
+# USAGE
+#
+#    ./dv2mp4 source target
+#
+# OPTIONS
+#
+#    -n, --dry-run                                             Show what would happen without converting files
+#    -q, --quiet                                               Suppress per-file progress output
+#    -v, --verbose                                             Show additional progress output
+#    -h, --help                                                Show this help text
+#
+# EXAMPLES
+#
+#    ./dv2mp4 ~/Videos/DV ~/Videos/MP4                         Convert all DV files
+#    ./dv2mp4 --dry-run ~/Videos/DV ~/Videos/MP4               Preview the conversion
+#
+# NEEDS
+#
+#    brew install ffmpeg exiftool
+#
+# Safe to stop (Ctrl-C) and run again: finished files are skipped.
+#
+
+set -euo pipefail
+
+readonly CRF=18
+readonly PRESET=slow
+SCRIPT_NAME=$(basename "$0")
+readonly SCRIPT_NAME
+
+BOLD=$'\e[1m'
+BLUE=$'\e[34m'
+GREEN=$'\e[32m'
+RED=$'\e[31m'
+DIM=$'\e[2m'
+RESET=$'\e[0m'
+if [[ ! -t 1 ]]; then
+  BOLD=''
+  BLUE=''
+  GREEN=''
+  RED=''
+  DIM=''
+  RESET=''
+fi
+
+info() { printf '%s●%s %s%s%s\n' "$BLUE" "$RESET" "$BOLD" "$*" "$RESET"; }
+ok() { printf '%s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
+err() { printf '%s: error: %s✗%s %s\n' "$SCRIPT_NAME" "$RED" "$RESET" "$*" >&2; }
+die() { err "$*"; exit 1; }
+
+show_help() {
+# shellcheck disable=SC2086
+awk '/^[^ #]/{c=1}c==0{print $0}' $0 | sed -n '/^#/p' | sed 1d | sed 's/^#/ /g' |
+  perl -pe "s/ #(.*)$/$(tput setaf 0)\1$(tput sgr 0)/" |
+  perl -pe "s/(USAGE|EXAMPLES|COMMANDS|OPTIONS|NEEDS)/$(tput setaf 0)\1$(tput sgr 0)/" |
+  perl -pe "s/\`(.+)\`/$(tput sgr 0 1)\1$(tput sgr 0)/"
+exit 1
+}
+
+usage_error() {
+  err "$*"
+  printf 'Use --help for usage.\n' >&2
+  exit 2
+}
+
+debug() {
+  [[ "${DEBUG:-0}" == '1' ]] && printf '%sDEBUG:%s %s\n' "$DIM" "$RESET" "$*" >&2
+  return 0
+}
+
+cleanup() {
+  [[ -n "${tmp:-}" && -e "$tmp" ]] && rm -f "$tmp"
+  [[ -n "${find_list:-}" && -e "$find_list" ]] && rm -f "$find_list"
+}
+
+interrupted() {
+  err 'interrupted; completed files were kept'
+  exit 130
+}
+
+encode_manifest_field() {
+  printf '%s' "$1" | base64 | tr -d '\n'
+}
+
+plausible() {
+  local value="$1"
+  local re='^(19|20)[0-9][0-9]-[01][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]$'
+  local normalized
+
+  [[ "$value" =~ $re ]] || return 1
+  [[ "${value%%-*}" -ge 1995 ]] || return 1
+  [[ ! "$value" > "$now" ]] || return 1
+  normalized=$(date -j -f '%Y-%m-%d %H:%M:%S' "$value" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || return 1
+  [[ "$normalized" == "$value" ]]
+}
+
+# Prints "YYYY-MM-DD HH:MM:SS", or nothing if no date can be found.
+recording_date() {
+  local file="$1"
+  local date_value
+
+  date_value=$(exiftool -s3 -d '%Y-%m-%d %H:%M:%S' -DateTimeOriginal "$file" 2>/dev/null)
+  if plausible "$date_value"; then
+    printf '%s\n' "$date_value"
+    return
+  fi
+
+  # Also support iMovie names such as "clip-2000-10-28 21;35;09.dv".
+  date_value=$(basename "$file" | sed -nE \
+    's/.*((19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}) ([0-9]{2})[;:.]([0-9]{2})[;:.]([0-9]{2}).*/\1 \3:\4:\5/p')
+  if plausible "$date_value"; then
+    printf '%s\n' "$date_value"
+  fi
+}
+
+find_completed_entry() {
+  local file="$1"
+  local manifest="$2"
+  local source64
+
+  [[ -f "$manifest" ]] || return 0
+  source64=$(encode_manifest_field "$file")
+  SRC="$file" SRC64="$source64" awk -F '\t' '
+    $1 == "v2" && $3 == ENVIRON["SRC64"] { r = "v2:" $2 }
+    $1 != "v2" && $2 == ENVIRON["SRC"] { r = "legacy:" $1 }
+    END { print r }
+  ' "$manifest"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    -n|--dry-run)
+      dry_run=1
+      shift
+      ;;
+    -q|--quiet)
+      quiet=1
+      shift
+      ;;
+    -v|--verbose)
+      verbose=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      usage_error "unknown option: $1"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[[ $# -eq 2 ]] || usage_error 'expected SOURCE_FOLDER and OUTPUT_FOLDER'
+
+dry_run=${dry_run:-0}
+quiet=${quiet:-0}
+verbose=${verbose:-0}
+src_arg="$1"
+out_arg="$2"
+
+for tool in ffmpeg exiftool; do
+  command -v "$tool" >/dev/null 2>&1 || die "missing $tool; install with: brew install ffmpeg exiftool"
+done
+
+[[ -d "$src_arg" ]] || die "source folder not found: $src_arg"
+src=$(cd "$src_arg" && pwd)
+
+if [[ "$dry_run" -eq 1 ]]; then
+  out="$out_arg"
+else
+  mkdir -p "$out_arg" || die "could not create output folder: $out_arg"
+  out=$(cd "$out_arg" && pwd)
+fi
+
+manifest="$out/converted.tsv"
+tab=$(printf '\t')
+tmp=''
+find_list="$PWD/.dv2mp4-find-$$.list"
+trap cleanup EXIT
+trap interrupted INT TERM
+
+now=$(date '+%Y-%m-%d %H:%M:%S')
+converted=0
+skipped=0
+failed=0
+undated=0
+planned=0
+
+if find "$src" -type f -iname '*.dv' ! -name '._*' -print0 > "$find_list"; then
+  find_status_code=0
+else
+  find_status_code=$?
+fi
+
+while IFS= read -r -d '' file; do
+  done_entry=$(find_completed_entry "$file" "$manifest")
+  case "$done_entry" in
+    v2:*)
+      encoded_rel=${done_entry#v2:}
+      done_rel=$({ printf '%s' "$encoded_rel" | base64 -D; printf '\001'; })
+      done_rel=${done_rel%$'\001'}
+      ;;
+    legacy:*)
+      done_rel=${done_entry#legacy:}
+      ;;
+    *)
+      done_rel=''
+      ;;
+  esac
+  if [[ -n "$done_rel" && -f "$out/$done_rel" ]]; then
+    skipped=$((skipped + 1))
+    continue
+  fi
+
+  when=$(recording_date "$file")
+  if [[ -n "$when" ]]; then
+    day=${when%% *}
+  else
+    day='unknown-date'
+    undated=$((undated + 1))
+  fi
+
+  name=$(basename "$file")
+  name=${name%.*}
+  rel="$day/$name.mp4"
+  i=2
+  while [[ -e "$out/$rel" ]]; do
+    rel="$day/$name ($i).mp4"
+    i=$((i + 1))
+  done
+
+  if [[ "$quiet" -eq 0 ]]; then
+    printf '%s\n   -> %s\n' "${file#"$src"/}" "$rel"
+  fi
+  if [[ "$dry_run" -eq 1 ]]; then
+    planned=$((planned + 1))
+    continue
+  fi
+
+  mkdir -p "$out/$day"
+  tmp="$out/$day/.converting-$$.mp4"
+  meta=()
+  [[ -n "$when" ]] && meta=(-metadata "creation_time=${when/ /T}")
+
+  if [[ "$verbose" -eq 1 ]]; then
+    info "converting ${file#"$src"/}"
+  fi
+
+  if ffmpeg -nostdin -hide_banner -loglevel error -stats -y -i "$file" \
+      -map 0:v:0 -map '0:a?' \
+      -vf bwdif=mode=send_field \
+      -c:v libx264 -crf "$CRF" -preset "$PRESET" -pix_fmt yuv420p \
+      -c:a aac -b:a 192k -ar 48000 \
+      "${meta[@]}" -movflags +faststart "$tmp" \
+    && [[ -s "$tmp" ]] && mv "$tmp" "$out/$rel"
+  then
+    if [[ -n "$when" ]]; then
+      touch -t "$(printf '%s\n' "$when" | sed -E 's/[-: ]//g; s/(..)$/.\1/')" "$out/$rel"
+    fi
+    printf 'v2%s%s%s%s\n' "$tab" "$(encode_manifest_field "$rel")" "$tab" "$(encode_manifest_field "$file")" >> "$manifest"
+    converted=$((converted + 1))
+  else
+    err "conversion failed: $file"
+    rm -f "$tmp"
+    failed=$((failed + 1))
+  fi
+  tmp=''
+done < "$find_list"
+
+if [[ "$find_status_code" -ne 0 ]]; then
+  err "failed to enumerate all files under: $src"
+  failed=$((failed + 1))
+fi
+
+printf '\n'
+if [[ "$dry_run" -eq 1 ]]; then
+  ok "dry run: $planned to convert, $skipped already done, $undated without a date"
+else
+  ok "converted: $converted; already done: $skipped; failed: $failed; without a date: $undated"
+fi
+
+[[ "$failed" -eq 0 ]]
